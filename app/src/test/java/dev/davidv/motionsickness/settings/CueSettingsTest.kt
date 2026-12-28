@@ -16,7 +16,7 @@ class CueSettingsTest {
     @Test
     fun writtenSettings_roundTrip() {
         val prefs = mutablePreferencesOf()
-        val settings = CueSettings(dotColor = DotColor.Both, mode = CueMode.Edges)
+        val settings = CueSettings(dotColor = DotColor.Both, mode = CueMode.Edges, autoDetection = true)
         writeCueSettings(prefs, settings)
         assertEquals(settings, parseCueSettings(prefs))
     }
