@@ -226,7 +226,7 @@ class MotionCuesService : Service() {
     }
 
     private fun onVehicleLocation(location: Location) {
-        if (!autoMonitoringEnabled || activityTransitionsRegistered) return
+        if (!autoMonitoringEnabled) return
         if (location.hasAccuracy() && location.accuracy > MAX_LOCATION_ACCURACY_METERS) return
 
         val now = android.os.SystemClock.elapsedRealtime()
@@ -473,6 +473,7 @@ class MotionCuesService : Service() {
 
     override fun onDestroy() {
         _state.value = CuesState.Stopped
+        unregisterActivityTransitions()
         unregisterLocationUpdates()
         scope.cancel()
         stopCueRendering()
