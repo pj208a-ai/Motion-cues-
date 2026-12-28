@@ -26,7 +26,7 @@ class MotionTileService : TileService() {
                 val tile = qsTile ?: return@collect
                 tile.state = when (state) {
                     CuesState.Running -> Tile.STATE_ACTIVE
-                    CuesState.Stopped, CuesState.Paused -> Tile.STATE_INACTIVE
+                    CuesState.Stopped, CuesState.Monitoring, CuesState.Paused -> Tile.STATE_INACTIVE
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     tile.subtitle = if (state == CuesState.Paused) getString(R.string.tile_paused) else null
@@ -51,7 +51,7 @@ class MotionTileService : TileService() {
         super.onClick()
         when (MotionCuesService.state.value) {
             CuesState.Running -> MotionCuesService.stop(this)
-            CuesState.Stopped, CuesState.Paused -> MotionCuesService.start(this)
+            CuesState.Stopped, CuesState.Monitoring, CuesState.Paused -> MotionCuesService.start(this)
         }
     }
 }
