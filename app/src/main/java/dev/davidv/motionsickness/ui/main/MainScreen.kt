@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
@@ -103,6 +104,17 @@ private fun MainScreenContent(
         ActivityResultContracts.RequestPermission(),
     ) { granted -> notifGranted = granted }
 
+    val locationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { permissions ->
+        val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            onUpdateSettings { it.copy(autoDetection = true) }
+            MotionCuesService.enableAutoDetection(context)
+        }
+    }
+
     Column(
         modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -149,6 +161,19 @@ private fun MainScreenContent(
                 enabled = overlayGranted && sensorLookup is SensorLookup.Available,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(stringResource(R.string.main_start)) }
+            CuesState.Monitoring -> {
+                Text(
+                    stringResource(R.string.main_auto_monitoring),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedButton(
+                    onClick = {
+                        onUpdateSettings { it.copy(autoDetection = false) }
+                        MotionCuesService.stop(context)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(stringResource(R.string.main_stop)) }
+            }
             CuesState.Running, CuesState.Paused -> {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (cuesState == CuesState.Running) {
@@ -171,6 +196,44 @@ private fun MainScreenContent(
         }
 
         if (settings != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(stringResource(R.string.settings_auto_detection), style = MaterialTheme.typography.titleSmall)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Checkbox(
+                    checked = settings.autoDetection,
+                    onCheckedChange = { enabled ->
+                        if (enabled) {
+                            if (hasLocationPermission(context)) {
+                                onUpdateSettings { it.copy(autoDetection = true) }
+                                MotionCuesService.enableAutoDetection(context)
+                            } else {
+                                locationLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                                    ),
+                                )
+                            }
+                        } else {
+                            onUpdateSettings { it.copy(autoDetection = false) }
+                            MotionCuesService.disableAutoDetection(context)
+                        }
+                    },
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.settings_auto_detection_description))
+                    if (settings.autoDetection && !hasLocationPermission(context)) {
+                        Text(
+                            stringResource(R.string.main_location_permission_required),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(8.dp))
             Text(stringResource(R.string.settings_dot_color), style = MaterialTheme.typography.titleSmall)
             ChoiceRow(
@@ -225,6 +288,14 @@ private fun sensorName(kind: MotionSensorKind): String = when (kind) {
     MotionSensorKind.LinearAcceleration -> "linear acceleration"
     MotionSensorKind.GameRotationVector -> "game rotation vector"
     MotionSensorKind.Gyroscope -> "gyroscope"
+}
+
+private fun hasLocationPermission(context: android.content.Context): Boolean {
+    val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+        PackageManager.PERMISSION_GRANTED
+    val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+        PackageManager.PERMISSION_GRANTED
+    return fine || coarse
 }
 
 private fun hasNotificationPermission(context: android.content.Context): Boolean {
