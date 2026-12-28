@@ -48,6 +48,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.navigation3.runtime.NavKey
 import dev.davidv.motionsickness.R
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import dev.davidv.motionsickness.motion.CuesState
 import dev.davidv.motionsickness.motion.MotionCuesService
 import dev.davidv.motionsickness.motion.MotionSensorKind
@@ -81,6 +83,9 @@ private fun MainScreenContent(
     var notifGranted by remember { mutableStateOf(hasNotificationPermission(context)) }
     val cuesState by MotionCuesService.state.collectAsStateWithLifecycle()
     val sensorLookup = remember { findMotionSensors(context.getSystemService(SensorManager::class.java)) }
+    val playServicesAvailability = remember(context) {
+        GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context)
+    }
 
     // Restore opt-in auto monitoring when the app is reopened after Android has stopped the
     // process. Explicitly stopped monitoring clears the saved preference in the service.
@@ -243,6 +248,23 @@ private fun MainScreenContent(
                     if (settings.autoDetection && !hasAutoDetectionPermission(context)) {
                         Text(
                             stringResource(R.string.main_location_permission_required),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (settings.autoDetection && playServicesAvailability != ConnectionResult.SUCCESS) {
+                        val statusText = when (playServicesAvailability) {
+                            ConnectionResult.SERVICE_INVALID ->
+                                "Google Play Services is marked SERVICE_INVALID on this device. Google vehicle detection cannot run; location fallback will be used when available. Signing in will not fix this."
+                            ConnectionResult.SERVICE_MISSING ->
+                                "Google Play Services is not installed. Location fallback will be used when available."
+                            ConnectionResult.SERVICE_DISABLED ->
+                                "Google Play Services is disabled. Location fallback will be used when available."
+                            else ->
+                                "Google Play Services is unavailable (status $playServicesAvailability). Location fallback will be used when available."
+                        }
+                        Text(
+                            statusText,
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                         )
