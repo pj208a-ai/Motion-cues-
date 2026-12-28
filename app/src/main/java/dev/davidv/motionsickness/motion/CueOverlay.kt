@@ -99,7 +99,7 @@ class CueOverlay(private val context: Context) {
         layers.clear()
     }
 
-    private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+    private val frameCallback: Choreographer.FrameCallback = Choreographer.FrameCallback { frameTimeNanos: Long ->
         if (!shown) return@FrameCallback
         val dt = if (lastFrameNs == 0L) 1f / 60f
         else ((frameTimeNanos - lastFrameNs) / 1e9f).coerceIn(0.001f, 0.1f)
