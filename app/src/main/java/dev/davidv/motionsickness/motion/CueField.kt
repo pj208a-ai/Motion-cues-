@@ -66,7 +66,7 @@ class CueField(private val pixelDensity: Float) {
                 val jitterY = (rng.nextFloat() - 0.5f) * 0.04f
                 homeX[i] = nx + jitterX
                 homeY[i] = ny + jitterY
-                size[i] = DOT_SIZE_DP * (0.85f + rng.nextFloat() * 0.3f)
+                size[i] = DOT_SIZE_DP * (0.65f + rng.nextFloat() * 0.7f)
                 i++
             }
         }
@@ -99,7 +99,8 @@ class CueField(private val pixelDensity: Float) {
         if (gridOy > GRID_EXTENT) gridOy -= wrapSpan
         else if (gridOy < -GRID_EXTENT) gridOy += wrapSpan
 
-        val target = max(0f, m.outOfPlane) * SIZE_OUT_OF_PLANE_GAIN
+        val accelMagnitude = sqrt(m.x * m.x + m.y * m.y + m.outOfPlane * m.outOfPlane)
+        val target = accelMagnitude * SIZE_ACCELERATION_GAIN
         if (target > sizeEnvelope) sizeEnvelope = target
         sizeEnvelope *= exp(-dt / SIZE_RELEASE_SEC)
     }
@@ -171,9 +172,9 @@ class CueField(private val pixelDensity: Float) {
         // Rotation (radians) absorbed before the grid starts following; filters hand shake.
         private const val ROTATION_SLACK_RAD = 0.035f
 
-        private const val SIZE_OUT_OF_PLANE_GAIN = 1.2f
+        private const val SIZE_ACCELERATION_GAIN = 0.35f
         private const val SIZE_RELEASE_SEC = 0.9f
-        private const val SIZE_BOOST_MAX = 8f
+        private const val SIZE_BOOST_MAX = 2.5f
 
         // Focus-mode radial falloff: below FOCUS_INNER (normalized distance from center,
         // 0=center 1=corner) dots are invisible; above FOCUS_OUTER they're full size.
