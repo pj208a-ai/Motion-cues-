@@ -138,6 +138,9 @@ class MotionCuesService : Service() {
 
     private fun startManualCues() {
         if (!Settings.canDrawOverlays(this)) {
+            // startForegroundService() must still be promoted before this service exits.
+            startForegroundForCurrentMode()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             _state.value = CuesState.Stopped
             stopSelf()
             return
@@ -154,6 +157,9 @@ class MotionCuesService : Service() {
 
     private fun beginAutoMonitoring() {
         if (!hasLocationPermission()) {
+            // Be safe if permission was revoked after the settings screen launched this service.
+            startForegroundForCurrentMode()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             _state.value = CuesState.Stopped
             stopSelf()
             return
