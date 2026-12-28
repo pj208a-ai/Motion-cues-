@@ -7,10 +7,10 @@ Motion cues is an Android app that shows motion-responsive dots over other apps 
 - Manual start, pause, and stop controls.
 - Independent overlays on each active display, including devices with two built-in screens.
 - Full-screen, focus, and edge-only dot layouts.
-- Opt-in automatic activation using Android's built-in location providers. Enable **Automatic vehicle activation** in the app and grant location permission. The app waits for sustained travel speed before showing cues and keeps them visible through short stops.
-- Automatic activation uses speed rather than trying to identify a specific vehicle type. It can work for cars, buses, and trains when Android can obtain reliable location updates. GPS reception, tunnels, location accuracy, and device firmware can affect detection.
-
-Automatic activation needs location permission. The app does not use Google Play Services Activity Recognition, so it does not depend on that API being available on the device.
+- Opt-in automatic activation using Google's Activity Recognition Transition API. It listens for entry into and exit from a vehicle and does not require a Google account sign-in. Enable **Automatic vehicle activation** and grant the Android Activity Recognition permission.
+- Android LocationManager speed remains enabled as a parallel fallback and can also help detect fast travel such as trains when location updates are available. Location permission is needed for this fallback.
+- The Google detector requires a working, authentic Google Play Services installation. When Play Services reports an unavailable or invalid service, the app logs that failure and continues using location speed if permission and a location provider are available.
+- Activity Recognition reports a general in-vehicle state; it does not distinguish cars, buses, and trains.
 
 ## Screenshots
 
