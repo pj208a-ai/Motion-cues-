@@ -83,7 +83,12 @@ class MotionCuesService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopSelfCleanly()
+                scope.launch {
+                    // A deliberate Stop means disable automatic monitoring too. This keeps the
+                    // launcher from restoring it on the next app open.
+                    (application as MotionApp).settings.update { it.copy(autoDetection = false) }
+                    stopSelfCleanly()
+                }
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
