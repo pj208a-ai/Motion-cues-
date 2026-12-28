@@ -1,0 +1,3 @@
+Adds Google Play Services Activity Recognition vehicle entry/exit detection without requiring a signed-in Google account.
+Keeps Android location-speed detection as a parallel fallback.
+Shows a warning when Google Play Services is missing, disabled, or invalid.
