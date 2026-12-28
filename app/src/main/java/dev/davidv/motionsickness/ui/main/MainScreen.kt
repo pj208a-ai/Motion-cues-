@@ -87,7 +87,7 @@ private fun MainScreenContent(
     LaunchedEffect(settings?.autoDetection, cuesState) {
         if (settings?.autoDetection == true &&
             cuesState == CuesState.Stopped &&
-            hasLocationPermission(context)
+            hasAutoDetectionPermission(context)
         ) {
             MotionCuesService.enableAutoDetection(context)
         }
@@ -119,13 +119,12 @@ private fun MainScreenContent(
     val locationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { permissions ->
-        val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+        val granted = permissions[Manifest.permission.ACTIVITY_RECOGNITION] == true ||
+            permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (granted) {
             onUpdateSettings { it.copy(autoDetection = true) }
-            if (cuesState != CuesState.Stopped) {
-                MotionCuesService.enableAutoDetection(context)
-            }
+            MotionCuesService.enableAutoDetection(context)
         }
     }
 
@@ -220,18 +219,18 @@ private fun MainScreenContent(
                     checked = settings.autoDetection,
                     onCheckedChange = { enabled ->
                         if (enabled) {
-                            if (hasLocationPermission(context)) {
+                            if (hasAutoDetectionPermission(context)) {
                                 onUpdateSettings { it.copy(autoDetection = true) }
-                                if (cuesState != CuesState.Stopped) {
-                                    MotionCuesService.enableAutoDetection(context)
-                                }
+                                MotionCuesService.enableAutoDetection(context)
                             } else {
-                                locationLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                        Manifest.permission.ACCESS_COARSE_LOCATION,
-                                    ),
-                                )
+                                val permissions = buildList {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        add(Manifest.permission.ACTIVITY_RECOGNITION)
+                                    }
+                                    add(Manifest.permission.ACCESS_FINE_LOCATION)
+                                    add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                }.toTypedArray()
+                                locationLauncher.launch(permissions)
                             }
                         } else {
                             onUpdateSettings { it.copy(autoDetection = false) }
@@ -241,7 +240,7 @@ private fun MainScreenContent(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(stringResource(R.string.settings_auto_detection_description))
-                    if (settings.autoDetection && !hasLocationPermission(context)) {
+                    if (settings.autoDetection && !hasAutoDetectionPermission(context)) {
                         Text(
                             stringResource(R.string.main_location_permission_required),
                             color = MaterialTheme.colorScheme.error,
@@ -304,6 +303,19 @@ private fun sensorName(kind: MotionSensorKind): String = when (kind) {
     MotionSensorKind.LinearAcceleration -> "linear acceleration"
     MotionSensorKind.GameRotationVector -> "game rotation vector"
     MotionSensorKind.Gyroscope -> "gyroscope"
+}
+
+private fun hasAutoDetectionPermission(context: android.content.Context): Boolean {
+    val activityPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) ==
+            PackageManager.PERMISSION_GRANTED
+    } else {
+        ContextCompat.checkSelfPermission(
+            context,
+            "com.google.android.gms.permission.ACTIVITY_RECOGNITION",
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+    return activityPermission || hasLocationPermission(context)
 }
 
 private fun hasLocationPermission(context: android.content.Context): Boolean {
