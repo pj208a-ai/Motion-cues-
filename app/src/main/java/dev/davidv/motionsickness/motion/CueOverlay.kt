@@ -20,9 +20,8 @@ import dev.davidv.motionsickness.settings.DotColor
 data class WindowRect(val x: Int, val y: Int, val width: Int, val height: Int)
 
 /**
- * Overlay windows needed for [mode]. Android flags a touch as obscured whenever it lands inside
- * another app's visible window, so [CueMode.Edges] uses four strips and leaves the middle of the
- * screen window-free. Top and bottom strips own the corners.
+ * Overlay windows needed for [mode]. Edges mode uses four narrow strips so the center of the
+ * screen remains free for apps which reject touches under overlays.
  */
 fun overlayWindowRects(mode: CueMode, screen: ScreenSize): List<WindowRect> {
     val w = screen.width
@@ -42,32 +41,34 @@ fun overlayWindowRects(mode: CueMode, screen: ScreenSize): List<WindowRect> {
 }
 
 /**
- * Owns the overlay windows and the per-frame loop: steps the shared [CueField] once per frame
- * and lets every window draw its part of it. Must be used from the main thread.
+ * Draws an independent cue field on every active Android display. A display-specific window
+ * context is important here: using the service's ordinary WindowManager always places the
+ * overlay on the default display, even when the device has a second built-in screen.
  */
 class CueOverlay(private val context: Context) {
 
-    private val windowManager = context.getSystemService(WindowManager::class.java)
+    private data class DisplayLayer(
+        val display: Display,
+        val windowContext: Context,
+        val windowManager: WindowManager,
+        val field: CueField,
+        val dots: DotLayout,
+        var screen: ScreenSize,
+        var rotation: DisplayRotation,
+        var views: List<CueOverlayView> = emptyList(),
+    )
+
     private val displayManager = context.getSystemService(DisplayManager::class.java)
-    private val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
-
-    private val field = CueField(context.resources.displayMetrics.density)
-    private val dots = DotLayout(CueField.PARTICLE_COUNT)
     private val painter = DotPainter()
-    private var views: List<CueOverlayView> = emptyList()
+    private val layers = LinkedHashMap<Int, DisplayLayer>()
 
-    private var mode = CueMode.Focus
-    private var screen = readScreenSize()
-    // The overlay rotates with the display, so the device-frame motion has to be re-expressed in
-    // the display's frame every frame.
-    private var rotation = DisplayRotation.fromSurfaceRotation(display.rotation)
+    private var mode = CueMode.Uniform
     private var deviceMotion = MotionVector.ZERO
-
     private var shown = false
     private var lastFrameNs = 0L
 
-    fun setMotion(m: MotionVector) {
-        deviceMotion = m
+    fun setMotion(motion: MotionVector) {
+        deviceMotion = motion
     }
 
     fun setDotColor(color: DotColor) {
@@ -77,15 +78,13 @@ class CueOverlay(private val context: Context) {
     fun setMode(newMode: CueMode) {
         if (newMode == mode) return
         mode = newMode
-        if (shown) rebuildWindows()
+        if (shown) layers.values.forEach(::rebuildWindows)
     }
 
     fun show() {
         if (shown) return
         shown = true
-        screen = readScreenSize()
-        rotation = DisplayRotation.fromSurfaceRotation(display.rotation)
-        rebuildWindows()
+        rebuildDisplays()
         displayManager.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
         lastFrameNs = 0L
         Choreographer.getInstance().postFrameCallback(frameCallback)
@@ -96,55 +95,137 @@ class CueOverlay(private val context: Context) {
         shown = false
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         displayManager.unregisterDisplayListener(displayListener)
-        removeWindows()
+        layers.values.forEach(::removeWindows)
+        layers.clear()
     }
 
-    private val frameCallback: Choreographer.FrameCallback = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            if (!shown) return
-            val dt = if (lastFrameNs == 0L) 1f / 60f
-                     else ((frameTimeNanos - lastFrameNs) / 1e9f).coerceIn(0.001f, 0.1f)
-            lastFrameNs = frameTimeNanos
-            field.step(deviceMotion.inDisplayFrame(rotation), dt)
-            field.layout(screen, mode, dots)
-            views.forEach { it.invalidate() }
-            Choreographer.getInstance().postFrameCallback(this)
+    private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        if (!shown) return@FrameCallback
+        val dt = if (lastFrameNs == 0L) 1f / 60f
+        else ((frameTimeNanos - lastFrameNs) / 1e9f).coerceIn(0.001f, 0.1f)
+        lastFrameNs = frameTimeNanos
+
+        layers.values.forEach { layer ->
+            layer.field.step(deviceMotion.inDisplayFrame(layer.rotation), dt)
+            layer.field.layout(layer.screen, mode, layer.dots)
+            layer.views.forEach { it.invalidate() }
         }
+        Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {
+            if (shown) rebuildDisplays()
+        }
+
+        override fun onDisplayRemoved(displayId: Int) {
+            layers.remove(displayId)?.let(::removeWindows)
+        }
+
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId != Display.DEFAULT_DISPLAY) return
-            rotation = DisplayRotation.fromSurfaceRotation(display.rotation)
-            val newScreen = readScreenSize()
-            if (newScreen == screen) return
-            screen = newScreen
-            rebuildWindows()
-        }
-        override fun onDisplayAdded(displayId: Int) {}
-        override fun onDisplayRemoved(displayId: Int) {}
-    }
-
-    private fun rebuildWindows() {
-        removeWindows()
-        views = overlayWindowRects(mode, screen).map { rect ->
-            val view = CueOverlayView(context, dots, painter)
-            windowManager.addView(view, windowParams(rect))
-            view
+            val display = displayManager.getDisplay(displayId) ?: return
+            val layer = layers[displayId]
+            if (layer == null) {
+                if (shown) rebuildDisplays()
+                return
+            }
+            val newScreen = readScreenSize(display)
+            val newRotation = DisplayRotation.fromSurfaceRotation(display.rotation)
+            if (newScreen != layer.screen || newRotation != layer.rotation) {
+                layer.screen = newScreen
+                layer.rotation = newRotation
+                rebuildWindows(layer)
+            }
         }
     }
 
-    private fun removeWindows() {
-        views.forEach { windowManager.removeView(it) }
-        views = emptyList()
+    private fun rebuildDisplays() {
+        val activeDisplays = displayManager.displays
+            .filter { it.isValid && it.state != Display.STATE_OFF }
+        val activeIds = activeDisplays.mapTo(mutableSetOf()) { it.displayId }
+
+        layers.keys.filter { it !in activeIds }.toList().forEach { id ->
+            layers.remove(id)?.let(::removeWindows)
+        }
+
+        activeDisplays.forEach { display ->
+            val existing = layers[display.displayId]
+            if (existing == null) {
+                createLayer(display)?.let { layer ->
+                    layers[display.displayId] = layer
+                    rebuildWindows(layer)
+                }
+            } else {
+                val size = readScreenSize(display)
+                val rotation = DisplayRotation.fromSurfaceRotation(display.rotation)
+                if (size != existing.screen || rotation != existing.rotation) {
+                    existing.screen = size
+                    existing.rotation = rotation
+                    rebuildWindows(existing)
+                }
+            }
+        }
     }
 
-    // Real size: the overlay covers system bars too. WindowMetrics would need a visual context.
+    private fun createLayer(display: Display): DisplayLayer? {
+        return try {
+            val displayContext = context.createDisplayContext(display)
+            val overlayContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                displayContext.createWindowContext(
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    null,
+                )
+            } else {
+                displayContext
+            }
+            val windowManager = overlayContext.getSystemService(WindowManager::class.java)
+                ?: return null
+            DisplayLayer(
+                display = display,
+                windowContext = overlayContext,
+                windowManager = windowManager,
+                field = CueField(overlayContext.resources.displayMetrics.density),
+                dots = DotLayout(CueField.PARTICLE_COUNT),
+                screen = readScreenSize(display),
+                rotation = DisplayRotation.fromSurfaceRotation(display.rotation),
+            )
+        } catch (_: RuntimeException) {
+            // Some OEM private displays do not permit application overlay windows. Keep the
+            // other displays working rather than failing the entire cue service.
+            null
+        }
+    }
+
+    private fun rebuildWindows(layer: DisplayLayer) {
+        removeWindows(layer)
+        val created = mutableListOf<CueOverlayView>()
+        try {
+            overlayWindowRects(mode, layer.screen).forEach { rect ->
+                val view = CueOverlayView(layer.windowContext, layer.dots, painter)
+                layer.windowManager.addView(view, windowParams(rect))
+                created += view
+            }
+            layer.views = created
+        } catch (_: RuntimeException) {
+            created.forEach { view ->
+                try { layer.windowManager.removeView(view) } catch (_: RuntimeException) {}
+            }
+            layer.views = emptyList()
+        }
+    }
+
+    private fun removeWindows(layer: DisplayLayer) {
+        layer.views.forEach { view ->
+            try { layer.windowManager.removeView(view) } catch (_: RuntimeException) {}
+        }
+        layer.views = emptyList()
+    }
+
     @Suppress("DEPRECATION")
-    private fun readScreenSize(): ScreenSize {
-        val p = Point()
-        display.getRealSize(p)
-        return ScreenSize(p.x, p.y)
+    private fun readScreenSize(display: Display): ScreenSize {
+        val point = Point()
+        display.getRealSize(point)
+        return ScreenSize(point.x, point.y)
     }
 
     private fun windowParams(rect: WindowRect) = WindowManager.LayoutParams(
@@ -168,11 +249,8 @@ class CueOverlay(private val context: Context) {
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
-        // Android 12+ (API 31) only tags touches as "obscured" — which security-sensitive
-        // views reject — if the overlay window's alpha is above ~0.8. Setting it just below
-        // that threshold lets taps fall through to apps below. The slight dimming is barely
-        // noticeable in practice.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Below the obscured-touch rejection threshold on Android 12+.
             alpha = 0.79f
         }
     }
