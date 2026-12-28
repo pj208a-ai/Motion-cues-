@@ -37,7 +37,7 @@ class ControlActivity : Activity() {
             Command.Pause -> MotionCuesService.pause(this)
             Command.Toggle -> when (MotionCuesService.state.value) {
                 CuesState.Running -> MotionCuesService.stop(this)
-                CuesState.Stopped, CuesState.Paused -> MotionCuesService.start(this)
+                CuesState.Stopped, CuesState.Monitoring, CuesState.Paused -> MotionCuesService.start(this)
             }
         }
         finish()
