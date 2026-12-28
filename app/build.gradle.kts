@@ -84,6 +84,7 @@ dependencies {
   androidTestImplementation(libs.androidx.test.espresso.core)
 
   implementation(libs.androidx.datastore.preferences)
+  implementation(libs.google.play.services.location)
 
   // Navigation
   implementation(libs.androidx.navigation3.ui)
