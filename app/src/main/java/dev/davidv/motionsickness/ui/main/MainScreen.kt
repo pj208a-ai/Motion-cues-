@@ -269,6 +269,16 @@ private fun MainScreenContent(
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
+                    if (settings.autoDetection &&
+                        playServicesAvailability != ConnectionResult.SUCCESS &&
+                        !hasLocationPermission(context)
+                    ) {
+                        Text(
+                            "The location fallback is also unavailable until location permission is allowed.",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
