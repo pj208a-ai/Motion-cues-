@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.max
 
@@ -94,6 +95,11 @@ class MotionCuesService : Service() {
                 startManualCues()
                 return START_STICKY
             }
+            ACTION_START_MANUAL -> {
+                manualRequested = true
+                startManualCues()
+                return START_STICKY
+            }
             ACTION_AUTO_MONITOR -> {
                 beginAutoMonitoring()
                 return START_STICKY
@@ -101,6 +107,21 @@ class MotionCuesService : Service() {
             ACTION_DISABLE_AUTO -> {
                 disableAutoMonitoring()
                 return if (manualRequested || cuesVisible) START_STICKY else START_NOT_STICKY
+            }
+            null -> {
+                // START_STICKY restarts can arrive with a null intent after process death.
+                // Restore the saved auto-monitoring preference rather than unexpectedly showing
+                // cues continuously as if the user had requested manual mode.
+                scope.launch {
+                    val saved = (application as MotionApp).settings.settings.first()
+                    if (saved.autoDetection && hasLocationPermission()) {
+                        beginAutoMonitoring()
+                    } else {
+                        manualRequested = true
+                        startManualCues()
+                    }
+                }
+                return START_STICKY
             }
             else -> {
                 manualRequested = true
@@ -121,6 +142,8 @@ class MotionCuesService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
             _state.value = CuesState.Stopped
             stopSelf()
+        } else {
+            _state.value = CuesState.Running
         }
     }
 
@@ -195,6 +218,7 @@ class MotionCuesService : Service() {
                 autoActivated = true
                 if (Settings.canDrawOverlays(this) && startCueRendering()) {
                     _state.value = CuesState.Running
+                    startForegroundForCurrentMode()
                 } else {
                     autoActivated = false
                     _state.value = CuesState.Monitoring
@@ -210,6 +234,7 @@ class MotionCuesService : Service() {
                     if (!manualRequested) {
                         stopCueRendering()
                         _state.value = CuesState.Monitoring
+                        startForegroundForCurrentMode()
                     }
                 }
             } else {
@@ -236,6 +261,7 @@ class MotionCuesService : Service() {
             estimator.motion.collectLatest { overlay.setMotion(it) }
         }
         cuesVisible = true
+        startForegroundForCurrentMode()
         return true
     }
 
@@ -321,7 +347,7 @@ class MotionCuesService : Service() {
         val notif = buildNotification(notifState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && autoMonitoringEnabled) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && autoMonitoringEnabled) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             }
             startForeground(NOTIFICATION_ID, notif, types)
@@ -399,6 +425,7 @@ class MotionCuesService : Service() {
         const val ACTION_STOP = "dev.davidv.motionsickness.ACTION_STOP"
         const val ACTION_PAUSE = "dev.davidv.motionsickness.ACTION_PAUSE"
         const val ACTION_RESUME = "dev.davidv.motionsickness.ACTION_RESUME"
+        const val ACTION_START_MANUAL = "dev.davidv.motionsickness.ACTION_START_MANUAL"
         const val ACTION_AUTO_MONITOR = "dev.davidv.motionsickness.ACTION_AUTO_MONITOR"
         const val ACTION_DISABLE_AUTO = "dev.davidv.motionsickness.ACTION_DISABLE_AUTO"
 
@@ -406,7 +433,7 @@ class MotionCuesService : Service() {
         val state: StateFlow<CuesState> = _state.asStateFlow()
 
         fun start(context: Context) {
-            val intent = Intent(context, MotionCuesService::class.java)
+            val intent = Intent(context, MotionCuesService::class.java).setAction(ACTION_START_MANUAL)
             context.startForegroundService(intent)
         }
 
