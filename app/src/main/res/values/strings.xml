@@ -13,7 +13,7 @@
     <string name="motion_cues_notification_text_paused">Paused. Tap Resume to show the dots again</string>
 
     <string name="main_title">Vehicle motion cues</string>
-    <string name="main_subtitle">Reduces motion sickness by showing dots that drift with the car\'s motion.</string>
+    <string name="main_subtitle">Reduces motion sickness with motion-responsive dots while travelling by car, bus, or train.</string>
     <string name="main_grant_overlay">Grant draw-over-apps permission</string>
     <string name="main_start">Start cues</string>
     <string name="main_stop">Stop cues</string>
