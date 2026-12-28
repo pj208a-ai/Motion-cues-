@@ -27,9 +27,9 @@
     <string name="dot_color_both">Both</string>
     <string name="settings_mode">Placement</string>
     <string name="settings_auto_detection">Automatic vehicle activation</string>
-    <string name="settings_auto_detection_description">Automatically show cues in a car, bus, or train. Uses location permission to estimate travel speed.</string>
+    <string name="settings_auto_detection_description">Automatically show cues in a car, bus, or train using Google Activity Recognition. No Google account sign-in is needed. Location speed is used as a fallback when available.</string>
     <string name="main_auto_monitoring">Monitoring travel speed. Motion cues will turn on automatically while travelling.</string>
-    <string name="main_location_permission_required">Location permission is required for automatic activation.</string>
+    <string name="main_location_permission_required">Allow Activity Recognition or location permission to use automatic activation.</string>
     <string name="mode_focus">Focus</string>
     <string name="mode_edges">Edges</string>
     <string name="mode_uniform">Full</string>
