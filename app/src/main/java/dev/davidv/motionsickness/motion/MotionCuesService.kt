@@ -3,6 +3,7 @@
 
 package dev.davidv.motionsickness.motion
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,12 +11,19 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.SensorManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import dev.davidv.motionsickness.MainActivity
 import dev.davidv.motionsickness.MotionApp
 import dev.davidv.motionsickness.R
@@ -28,22 +36,33 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlin.math.max
 
 /**
- * Hosts the motion-cue overlay for as long as the user wants it visible. Lives as a foreground
- * service because we need the overlay and sensor stream to survive when the launcher activity
- * is no longer in the foreground (the whole point is to draw *over* other apps).
+ * Hosts motion-cue overlays and, when enabled by the user, monitors Android location speed to
+ * automatically activate while travelling in a car, bus, or train. This deliberately uses the
+ * platform LocationManager rather than Google Play Services Activity Recognition, which is not
+ * available on some AYN firmware builds.
  */
-enum class CuesState { Stopped, Running, Paused }
+enum class CuesState { Stopped, Monitoring, Running, Paused }
 
 class MotionCuesService : Service() {
 
     private lateinit var overlay: CueOverlay
     private lateinit var sensorManager: SensorManager
+    private lateinit var locationManager: LocationManager
     private var motionEstimator: MotionEstimator? = null
+    private var locationListener: LocationListener? = null
 
     private val scope = CoroutineScope(Dispatchers.Main)
     private var motionJob: Job? = null
+    private var manualRequested = false
+    private var autoMonitoringEnabled = false
+    private var autoActivated = false
+    private var highSpeedSinceMs = 0L
+    private var lowSpeedSinceMs = 0L
+    private var previousLocation: Location? = null
+    private var cuesVisible = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -51,6 +70,7 @@ class MotionCuesService : Service() {
         super.onCreate()
         overlay = CueOverlay(this)
         sensorManager = getSystemService(SensorManager::class.java)
+        locationManager = getSystemService(LocationManager::class.java)
         scope.launch {
             (application as MotionApp).settings.settings.collect {
                 overlay.setDotColor(it.dotColor)
@@ -69,62 +89,242 @@ class MotionCuesService : Service() {
                 pause()
                 return START_STICKY
             }
-        }
-
-        if (!Settings.canDrawOverlays(this)) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        val sensors = when (val lookup = findMotionSensors(sensorManager)) {
-            is SensorLookup.Available -> lookup.sensors
-            is SensorLookup.Missing -> {
-                stopSelf()
-                return START_NOT_STICKY
+            ACTION_RESUME -> {
+                manualRequested = true
+                startManualCues()
+                return START_STICKY
+            }
+            ACTION_AUTO_MONITOR -> {
+                beginAutoMonitoring()
+                return START_STICKY
+            }
+            ACTION_DISABLE_AUTO -> {
+                disableAutoMonitoring()
+                return if (manualRequested || cuesVisible) START_STICKY else START_NOT_STICKY
+            }
+            else -> {
+                manualRequested = true
+                startManualCues()
+                return START_STICKY
             }
         }
+    }
 
-        startForeground(CuesState.Running)
-        val estimator = motionEstimator ?: MotionEstimator(sensorManager, sensors).also { motionEstimator = it }
+    private fun startManualCues() {
+        if (!Settings.canDrawOverlays(this)) {
+            _state.value = CuesState.Stopped
+            stopSelf()
+            return
+        }
+        startForegroundForCurrentMode()
+        if (!startCueRendering()) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            _state.value = CuesState.Stopped
+            stopSelf()
+        }
+    }
+
+    private fun beginAutoMonitoring() {
+        if (!hasLocationPermission()) {
+            _state.value = CuesState.Stopped
+            stopSelf()
+            return
+        }
+        autoMonitoringEnabled = true
+        startForegroundForCurrentMode()
+        registerLocationUpdates()
+        if (!cuesVisible) _state.value = CuesState.Monitoring
+    }
+
+    private fun registerLocationUpdates() {
+        unregisterLocationUpdates()
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                onVehicleLocation(location)
+            }
+            @Deprecated("Deprecated by Android")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+            override fun onProviderEnabled(provider: String) = Unit
+            override fun onProviderDisabled(provider: String) = Unit
+        }
+        locationListener = listener
+
+        var registered = false
+        for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+            try {
+                if (locationManager.isProviderEnabled(provider)) {
+                    locationManager.requestLocationUpdates(
+                        provider,
+                        LOCATION_INTERVAL_MS,
+                        0f,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                    registered = true
+                }
+            } catch (_: SecurityException) {
+                // A user can revoke location permission while the service is alive.
+            } catch (_: IllegalArgumentException) {
+                // Provider is not implemented by this firmware.
+            }
+        }
+        if (!registered && !cuesVisible) _state.value = CuesState.Monitoring
+    }
+
+    private fun onVehicleLocation(location: Location) {
+        if (!autoMonitoringEnabled) return
+        if (location.hasAccuracy() && location.accuracy > MAX_LOCATION_ACCURACY_METERS) return
+
+        val now = android.os.SystemClock.elapsedRealtime()
+        val previous = previousLocation
+        val calculatedSpeed = if (location.hasSpeed()) {
+            location.speed
+        } else if (previous != null) {
+            val seconds = (location.time - previous.time) / 1000f
+            if (seconds > 0f) previous.distanceTo(location) / seconds else 0f
+        } else {
+            0f
+        }
+        previousLocation = location
+        val speed = max(0f, calculatedSpeed)
+
+        if (speed >= VEHICLE_START_SPEED_MPS) {
+            lowSpeedSinceMs = 0L
+            if (highSpeedSinceMs == 0L) highSpeedSinceMs = now
+            if (!autoActivated && now - highSpeedSinceMs >= START_CONFIRMATION_MS) {
+                autoActivated = true
+                if (Settings.canDrawOverlays(this) && startCueRendering()) {
+                    _state.value = CuesState.Running
+                } else {
+                    autoActivated = false
+                    _state.value = CuesState.Monitoring
+                }
+            }
+        } else {
+            highSpeedSinceMs = 0L
+            if (autoActivated && speed <= VEHICLE_STOP_SPEED_MPS) {
+                if (lowSpeedSinceMs == 0L) lowSpeedSinceMs = now
+                if (now - lowSpeedSinceMs >= STOP_CONFIRMATION_MS) {
+                    autoActivated = false
+                    lowSpeedSinceMs = 0L
+                    if (!manualRequested) {
+                        stopCueRendering()
+                        _state.value = CuesState.Monitoring
+                    }
+                }
+            } else {
+                lowSpeedSinceMs = 0L
+            }
+        }
+    }
+
+    private fun startCueRendering(): Boolean {
+        if (cuesVisible) return true
+        val sensors = when (val lookup = findMotionSensors(sensorManager)) {
+            is SensorLookup.Available -> lookup.sensors
+            is SensorLookup.Missing -> return false
+        }
+        if (!Settings.canDrawOverlays(this)) return false
+
+        startForegroundForCurrentMode()
+        val estimator = motionEstimator ?: MotionEstimator(sensorManager, sensors)
+            .also { motionEstimator = it }
         estimator.start()
         overlay.show()
         motionJob?.cancel()
-        motionJob = scope.launch { estimator.motion.collectLatest { overlay.setMotion(it) } }
-        _state.value = CuesState.Running
-        return START_STICKY
+        motionJob = scope.launch {
+            estimator.motion.collectLatest { overlay.setMotion(it) }
+        }
+        cuesVisible = true
+        return true
+    }
+
+    private fun stopCueRendering() {
+        motionJob?.cancel()
+        motionJob = null
+        motionEstimator?.stop()
+        overlay.hide()
+        cuesVisible = false
+    }
+
+    private fun disableAutoMonitoring() {
+        autoMonitoringEnabled = false
+        unregisterLocationUpdates()
+        highSpeedSinceMs = 0L
+        lowSpeedSinceMs = 0L
+        previousLocation = null
+        if (autoActivated && !manualRequested) stopCueRendering()
+        autoActivated = false
+
+        if (!manualRequested && !cuesVisible) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            _state.value = CuesState.Stopped
+            stopSelf()
+        } else if (cuesVisible) {
+            _state.value = CuesState.Running
+        }
+    }
+
+    private fun unregisterLocationUpdates() {
+        locationListener?.let {
+            try { locationManager.removeUpdates(it) } catch (_: SecurityException) {}
+        }
+        locationListener = null
     }
 
     private fun pause() {
-        if (_state.value != CuesState.Running) return
-        motionJob?.cancel()
-        motionJob = null
-        motionEstimator?.stop()
-        overlay.hide()
+        manualRequested = false
+        autoMonitoringEnabled = false
+        autoActivated = false
+        unregisterLocationUpdates()
+        stopCueRendering()
+        highSpeedSinceMs = 0L
+        lowSpeedSinceMs = 0L
         _state.value = CuesState.Paused
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(CuesState.Paused))
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification(CuesState.Paused))
     }
 
     private fun stopSelfCleanly() {
-        motionJob?.cancel()
-        motionJob = null
-        motionEstimator?.stop()
-        overlay.hide()
+        manualRequested = false
+        autoMonitoringEnabled = false
+        autoActivated = false
+        unregisterLocationUpdates()
+        stopCueRendering()
         stopForeground(STOP_FOREGROUND_REMOVE)
+        _state.value = CuesState.Stopped
         stopSelf()
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        return fine || coarse
     }
 
     override fun onDestroy() {
         _state.value = CuesState.Stopped
+        unregisterLocationUpdates()
         scope.cancel()
-        motionEstimator?.stop()
-        overlay.hide()
+        stopCueRendering()
         super.onDestroy()
     }
 
-    private fun startForeground(state: CuesState) {
-        val notif = buildNotification(state)
+    private fun startForegroundForCurrentMode() {
+        val notifState = when {
+            _state.value == CuesState.Paused -> CuesState.Paused
+            autoMonitoringEnabled && !cuesVisible -> CuesState.Monitoring
+            else -> CuesState.Running
+        }
+        val notif = buildNotification(notifState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && autoMonitoringEnabled) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+            startForeground(NOTIFICATION_ID, notif, types)
         } else {
             startForeground(NOTIFICATION_ID, notif)
         }
@@ -158,6 +358,11 @@ class MotionCuesService : Service() {
                 R.string.motion_cues_notification_resume,
                 R.string.motion_cues_notification_text_paused,
             )
+            CuesState.Monitoring -> Triple(
+                ACTION_STOP,
+                R.string.motion_cues_notification_stop,
+                R.string.motion_cues_notification_text_monitoring,
+            )
             CuesState.Running, CuesState.Stopped -> Triple(
                 ACTION_PAUSE,
                 R.string.motion_cues_notification_pause,
@@ -183,9 +388,19 @@ class MotionCuesService : Service() {
 
     companion object {
         private const val NOTIFICATION_ID = 1001
+        private const val LOCATION_INTERVAL_MS = 3_000L
+        private const val MAX_LOCATION_ACCURACY_METERS = 100f
+        // A sustained speed of ~11 km/h is above normal walking pace and works for slow buses.
+        private const val VEHICLE_START_SPEED_MPS = 3.0f
+        private const val VEHICLE_STOP_SPEED_MPS = 1.4f
+        private const val START_CONFIRMATION_MS = 20_000L
+        private const val STOP_CONFIRMATION_MS = 120_000L
+
         const val ACTION_STOP = "dev.davidv.motionsickness.ACTION_STOP"
         const val ACTION_PAUSE = "dev.davidv.motionsickness.ACTION_PAUSE"
         const val ACTION_RESUME = "dev.davidv.motionsickness.ACTION_RESUME"
+        const val ACTION_AUTO_MONITOR = "dev.davidv.motionsickness.ACTION_AUTO_MONITOR"
+        const val ACTION_DISABLE_AUTO = "dev.davidv.motionsickness.ACTION_DISABLE_AUTO"
 
         private val _state = MutableStateFlow(CuesState.Stopped)
         val state: StateFlow<CuesState> = _state.asStateFlow()
@@ -193,6 +408,16 @@ class MotionCuesService : Service() {
         fun start(context: Context) {
             val intent = Intent(context, MotionCuesService::class.java)
             context.startForegroundService(intent)
+        }
+
+        fun enableAutoDetection(context: Context) {
+            val intent = Intent(context, MotionCuesService::class.java).setAction(ACTION_AUTO_MONITOR)
+            context.startForegroundService(intent)
+        }
+
+        fun disableAutoDetection(context: Context) {
+            val intent = Intent(context, MotionCuesService::class.java).setAction(ACTION_DISABLE_AUTO)
+            context.startService(intent)
         }
 
         fun pause(context: Context) {
