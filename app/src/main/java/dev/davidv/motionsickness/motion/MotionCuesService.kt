@@ -21,12 +21,17 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.davidv.motionsickness.MainActivity
 import dev.davidv.motionsickness.MotionApp
 import dev.davidv.motionsickness.R
+import com.google.android.gms.location.ActivityRecognition
+import com.google.android.gms.location.ActivityTransition
+import com.google.android.gms.location.ActivityTransitionRequest
+import com.google.android.gms.location.DetectedActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,10 +46,10 @@ import kotlinx.coroutines.launch
 import kotlin.math.max
 
 /**
- * Hosts motion-cue overlays and, when enabled by the user, monitors Android location speed to
- * automatically activate while travelling in a car, bus, or train. This deliberately uses the
- * platform LocationManager rather than Google Play Services Activity Recognition, which is not
- * available on some AYN firmware builds.
+ * Hosts motion-cue overlays and opt-in vehicle detection. Google Play Services Activity
+ * Recognition Transition API is preferred; Android LocationManager speed is retained as a
+ * fallback for devices where the Play Services API is missing or invalid. Activity Recognition
+ * itself does not require a Google account sign-in, but it does require working Play Services.
  */
 enum class CuesState { Stopped, Monitoring, Running, Paused }
 
@@ -55,6 +60,8 @@ class MotionCuesService : Service() {
     private lateinit var locationManager: LocationManager
     private var motionEstimator: MotionEstimator? = null
     private var locationListener: LocationListener? = null
+    private var activityTransitionPendingIntent: PendingIntent? = null
+    private var activityTransitionsRegistered = false
 
     private val scope = CoroutineScope(Dispatchers.Main)
     private var motionJob: Job? = null
@@ -114,13 +121,23 @@ class MotionCuesService : Service() {
                 disableAutoMonitoring()
                 return if (manualRequested || cuesVisible) START_STICKY else START_NOT_STICKY
             }
+            ACTION_VEHICLE_ENTER -> {
+                startForegroundForCurrentMode()
+                handleVehicleTransition(entered = true)
+                return START_STICKY
+            }
+            ACTION_VEHICLE_EXIT -> {
+                startForegroundForCurrentMode()
+                handleVehicleTransition(entered = false)
+                return START_STICKY
+            }
             null -> {
                 // START_STICKY restarts can arrive with a null intent after process death.
                 // Restore the saved auto-monitoring preference rather than unexpectedly showing
                 // cues continuously as if the user had requested manual mode.
                 scope.launch {
                     val saved = (application as MotionApp).settings.settings.first()
-                    if (saved.autoDetection && hasLocationPermission()) {
+                    if (saved.autoDetection && hasAutoDetectionPermission()) {
                         beginAutoMonitoring()
                     } else {
                         manualRequested = true
@@ -157,7 +174,7 @@ class MotionCuesService : Service() {
     }
 
     private fun beginAutoMonitoring() {
-        if (!hasLocationPermission()) {
+        if (!hasAutoDetectionPermission()) {
             // Be safe if permission was revoked after the settings screen launched this service.
             startForegroundForCurrentMode()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -167,8 +184,10 @@ class MotionCuesService : Service() {
         }
         autoMonitoringEnabled = true
         startForegroundForCurrentMode()
-        registerLocationUpdates()
+        registerActivityTransitions()
+        if (hasLocationPermission()) registerLocationUpdates()
         if (!cuesVisible) _state.value = CuesState.Monitoring
+        startForegroundForCurrentMode()
     }
 
     private fun registerLocationUpdates() {
@@ -207,7 +226,7 @@ class MotionCuesService : Service() {
     }
 
     private fun onVehicleLocation(location: Location) {
-        if (!autoMonitoringEnabled) return
+        if (!autoMonitoringEnabled || activityTransitionsRegistered) return
         if (location.hasAccuracy() && location.accuracy > MAX_LOCATION_ACCURACY_METERS) return
 
         val now = android.os.SystemClock.elapsedRealtime()
@@ -255,6 +274,98 @@ class MotionCuesService : Service() {
         }
     }
 
+    private fun registerActivityTransitions() {
+        if (!hasActivityRecognitionPermission()) {
+            Log.w(TAG, "Activity Recognition permission not granted; using location fallback when available")
+            return
+        }
+
+        val transitions = listOf(
+            ActivityTransition.Builder()
+                .setActivityType(DetectedActivity.IN_VEHICLE)
+                .setActivityTransition(ActivityTransition.ACTIVITY_TRANSITION_ENTER)
+                .build(),
+            ActivityTransition.Builder()
+                .setActivityType(DetectedActivity.IN_VEHICLE)
+                .setActivityTransition(ActivityTransition.ACTIVITY_TRANSITION_EXIT)
+                .build(),
+        )
+        val request = ActivityTransitionRequest(transitions)
+        val callbackIntent = Intent(this, ActivityTransitionReceiver::class.java)
+            .setAction(ACTION_ACTIVITY_TRANSITION_CALLBACK)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+        val callback = PendingIntent.getBroadcast(this, ACTIVITY_TRANSITION_REQUEST_CODE, callbackIntent, flags)
+        activityTransitionPendingIntent = callback
+
+        try {
+            ActivityRecognition.getClient(this)
+                .requestActivityTransitionUpdates(request, callback)
+                .addOnSuccessListener {
+                    activityTransitionsRegistered = true
+                    Log.i(TAG, "Google Activity Recognition vehicle transitions registered")
+                }
+                .addOnFailureListener { error ->
+                    activityTransitionsRegistered = false
+                    Log.w(TAG, "Google Activity Recognition unavailable; keeping location fallback active", error)
+                }
+        } catch (error: Exception) {
+            activityTransitionsRegistered = false
+            Log.w(TAG, "Could not connect to Google Activity Recognition; using location fallback", error)
+        }
+    }
+
+    private fun unregisterActivityTransitions() {
+        val callback = activityTransitionPendingIntent ?: return
+        try {
+            ActivityRecognition.getClient(this).removeActivityTransitionUpdates(callback)
+                .addOnFailureListener { error ->
+                    Log.w(TAG, "Could not remove Google Activity Recognition updates", error)
+                }
+        } catch (error: Exception) {
+            Log.w(TAG, "Error while removing Google Activity Recognition updates", error)
+        }
+        activityTransitionPendingIntent = null
+        activityTransitionsRegistered = false
+    }
+
+    /**
+     * Restores monitoring if Android recreated this service for a transition PendingIntent, then
+     * shows/hides the overlay for the vehicle boundary reported by Google's transition classifier.
+     */
+    private fun handleVehicleTransition(entered: Boolean) {
+        scope.launch {
+            if (!autoMonitoringEnabled) {
+                val saved = (application as MotionApp).settings.settings.first()
+                if (!saved.autoDetection || !hasAutoDetectionPermission()) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    _state.value = CuesState.Stopped
+                    stopSelf()
+                    return@launch
+                }
+                beginAutoMonitoring()
+            }
+
+            if (entered) {
+                autoActivated = true
+                lowSpeedSinceMs = 0L
+                if (Settings.canDrawOverlays(this@MotionCuesService) && startCueRendering()) {
+                    _state.value = CuesState.Running
+                } else {
+                    autoActivated = false
+                    _state.value = CuesState.Monitoring
+                }
+            } else {
+                autoActivated = false
+                highSpeedSinceMs = 0L
+                lowSpeedSinceMs = 0L
+                if (!manualRequested) stopCueRendering()
+                _state.value = if (cuesVisible) CuesState.Running else CuesState.Monitoring
+            }
+            startForegroundForCurrentMode()
+        }
+    }
+
     private fun startCueRendering(): Boolean {
         if (cuesVisible) return true
         val sensors = when (val lookup = findMotionSensors(sensorManager)) {
@@ -287,6 +398,7 @@ class MotionCuesService : Service() {
 
     private fun disableAutoMonitoring() {
         autoMonitoringEnabled = false
+        unregisterActivityTransitions()
         unregisterLocationUpdates()
         highSpeedSinceMs = 0L
         lowSpeedSinceMs = 0L
@@ -313,6 +425,7 @@ class MotionCuesService : Service() {
     private fun pause() {
         manualRequested = false
         autoMonitoringEnabled = false
+        unregisterActivityTransitions()
         scope.launch {
             (application as MotionApp).settings.update { it.copy(autoDetection = false) }
         }
@@ -330,11 +443,24 @@ class MotionCuesService : Service() {
         manualRequested = false
         autoMonitoringEnabled = false
         autoActivated = false
+        unregisterActivityTransitions()
         unregisterLocationUpdates()
         stopCueRendering()
         stopForeground(STOP_FOREGROUND_REMOVE)
         _state.value = CuesState.Stopped
         stopSelf()
+    }
+
+    private fun hasAutoDetectionPermission(): Boolean =
+        hasActivityRecognitionPermission() || hasLocationPermission()
+
+    private fun hasActivityRecognitionPermission(): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Manifest.permission.ACTIVITY_RECOGNITION
+        } else {
+            "com.google.android.gms.permission.ACTIVITY_RECOGNITION"
+        }
+        return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun hasLocationPermission(): Boolean {
@@ -362,7 +488,9 @@ class MotionCuesService : Service() {
         val notif = buildNotification(notifState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && autoMonitoringEnabled) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                autoMonitoringEnabled && hasLocationPermission()
+            ) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             }
             startForeground(NOTIFICATION_ID, notif, types)
@@ -428,7 +556,9 @@ class MotionCuesService : Service() {
     }
 
     companion object {
+        private const val TAG = "MotionCuesService"
         private const val NOTIFICATION_ID = 1001
+        private const val ACTIVITY_TRANSITION_REQUEST_CODE = 901
         private const val LOCATION_INTERVAL_MS = 3_000L
         private const val MAX_LOCATION_ACCURACY_METERS = 100f
         // A sustained speed of ~11 km/h is above normal walking pace and works for slow buses.
@@ -443,6 +573,9 @@ class MotionCuesService : Service() {
         const val ACTION_START_MANUAL = "dev.davidv.motionsickness.ACTION_START_MANUAL"
         const val ACTION_AUTO_MONITOR = "dev.davidv.motionsickness.ACTION_AUTO_MONITOR"
         const val ACTION_DISABLE_AUTO = "dev.davidv.motionsickness.ACTION_DISABLE_AUTO"
+        const val ACTION_ACTIVITY_TRANSITION_CALLBACK = "dev.davidv.motionsickness.ACTIVITY_TRANSITION_CALLBACK"
+        const val ACTION_VEHICLE_ENTER = "dev.davidv.motionsickness.ACTION_VEHICLE_ENTER"
+        const val ACTION_VEHICLE_EXIT = "dev.davidv.motionsickness.ACTION_VEHICLE_EXIT"
 
         private val _state = MutableStateFlow(CuesState.Stopped)
         val state: StateFlow<CuesState> = _state.asStateFlow()
