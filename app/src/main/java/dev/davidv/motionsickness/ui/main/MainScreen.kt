@@ -31,6 +31,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,6 +82,17 @@ private fun MainScreenContent(
     val cuesState by MotionCuesService.state.collectAsStateWithLifecycle()
     val sensorLookup = remember { findMotionSensors(context.getSystemService(SensorManager::class.java)) }
 
+    // Restore opt-in auto monitoring when the app is reopened after Android has stopped the
+    // process. Explicitly stopped monitoring clears the saved preference in the service.
+    LaunchedEffect(settings?.autoDetection, cuesState) {
+        if (settings?.autoDetection == true &&
+            cuesState == CuesState.Stopped &&
+            hasLocationPermission(context)
+        ) {
+            MotionCuesService.enableAutoDetection(context)
+        }
+    }
+
     // Permissions can change while we're backgrounded (user toggled them in Settings).
     // Re-query on resume so the UI stays honest.
     DisposableEffect(lifecycleOwner) {
@@ -111,7 +123,9 @@ private fun MainScreenContent(
             permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (granted) {
             onUpdateSettings { it.copy(autoDetection = true) }
-            MotionCuesService.enableAutoDetection(context)
+            if (cuesState != CuesState.Stopped) {
+                MotionCuesService.enableAutoDetection(context)
+            }
         }
     }
 
@@ -208,7 +222,9 @@ private fun MainScreenContent(
                         if (enabled) {
                             if (hasLocationPermission(context)) {
                                 onUpdateSettings { it.copy(autoDetection = true) }
-                                MotionCuesService.enableAutoDetection(context)
+                                if (cuesState != CuesState.Stopped) {
+                                    MotionCuesService.enableAutoDetection(context)
+                                }
                             } else {
                                 locationLauncher.launch(
                                     arrayOf(
